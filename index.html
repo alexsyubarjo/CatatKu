@@ -241,7 +241,8 @@ function txForm(t,extra){const isNew=!t||!TX.includes(t);t=t||{id:uid(),type:'ou
  <div class="prev" id="pv" ${t.hasImg||extra?.img?'':'hidden'}><img id="pimg" alt="Foto struk"><div class="hint">${t.src==='scan'?'Angka diisi otomatis dari struk. Periksa sebelum menyimpan, karena hasil baca kamera bisa keliru.':'Foto struk tersimpan.'}</div></div>
  <div class="seg" id="tt" style="margin-top:12px"><button type="button" data-v="out">Pengeluaran</button><button type="button" data-v="in">Pemasukan</button></div>
  <label for="ta">Jumlah (Rp)</label><input id="ta" class="amt" inputmode="numeric" autocomplete="off" required value="${t.amount?fmtInput(t.amount):''}" placeholder="0">
- ${extra&&extra.amounts&&extra.amounts.length>1?`<div class="hint" style="margin-top:6px">Angka lain di struk: <span class="chips" style="display:inline-flex;margin-top:6px">${extra.amounts.slice(0,6).map(a=>`<button type="button" class="sm" data-amt="${a}">${rp(a)}</button>`).join('')}</span></div>`:''}
+ ${extra&&extra.conf?`<div id="conf" class="hint" style="margin-top:6px;color:${extra.conf==='ok'?'var(--in)':'var(--out)'}">${extra.conf==='ok'?'✓ Total cocok dengan: '+esc(extra.why.join(', ')):'Periksa total ini: '+(extra.why.length?'terbaca dari '+esc(extra.why.join(', '))+', ':'')+'belum cocok dengan hitungan lain di struk.'}<span id="ocrc" hidden>${extra.oc}</span></div>`:''}
+ ${extra&&extra.amounts&&(extra.amounts.length>1||(extra.amounts.length&&!t.amount))?`<div class="hint" style="margin-top:6px">Angka lain di struk: <span class="chips" style="display:inline-flex;margin-top:6px">${extra.amounts.slice(0,6).map(a=>`<button type="button" class="sm" data-amt="${a}">${rp(a)}</button>`).join('')}</span></div>`:''}
  <label>Kategori</label><div class="chips" id="tc"></div>
  <label for="tm">Toko / keterangan</label><input id="tm" value="${esc(t.merchant)}" placeholder="mis. Indomaret, makan siang">
  <div class="row" style="flex-wrap:nowrap"><div class="sp"><label for="td">Tanggal</label><input id="td" type="date" value="${esc(t.date)}" max="${today()}"></div><div style="width:40%"><label for="tj">Jam</label><input id="tj" type="time" value="${esc(t.time||'')}"></div></div>
@@ -278,37 +279,104 @@ $('#cam').onchange=$('#gal').onchange=e=>{const f=e.target.files&&e.target.files
 
 const loadImg=f=>new Promise((res,rej)=>{const u=URL.createObjectURL(f);const im=new Image();im.onload=()=>{res(im);URL.revokeObjectURL(u)};im.onerror=()=>{rej(new Error('img'));URL.revokeObjectURL(u)};im.src=u});
 const toCanvas=(im,max)=>{const s=Math.min(1,max/Math.max(im.naturalWidth,im.naturalHeight));const c=document.createElement('canvas');c.width=Math.round(im.naturalWidth*s);c.height=Math.round(im.naturalHeight*s);c.getContext('2d').drawImage(im,0,0,c.width,c.height);return c};
-const enhance=c=>{const x=c.getContext('2d');const d=x.getImageData(0,0,c.width,c.height),p=d.data;let mn=255,mx=0;
- for(let i=0;i<p.length;i+=4){const g=p[i]*.299+p[i+1]*.587+p[i+2]*.114;p[i]=g;if(g<mn)mn=g;if(g>mx)mx=g}
- const lo=mn+(mx-mn)*.08,hi=mx-(mx-mn)*.12,k=255/Math.max(1,hi-lo);for(let i=0;i<p.length;i+=4){const v=Math.max(0,Math.min(255,(p[i]-lo)*k));p[i]=p[i+1]=p[i+2]=v}
- x.putImageData(d,0,0);return c};
 const toBlob=(c,q)=>new Promise(r=>c.toBlob(r,'image/jpeg',q));
+const pause=()=>new Promise(r=>setTimeout(r,30));
+
+/* --- pengolahan gambar: potong struk, luruskan, ratakan cahaya --- */
+const mk=(w,h)=>{const c=document.createElement('canvas');c.width=Math.max(1,w);c.height=Math.max(1,h);return c};
+const grayOf=c=>{const d=c.getContext('2d',{willReadFrequently:true}).getImageData(0,0,c.width,c.height).data;const g=new Uint8ClampedArray(c.width*c.height);for(let i=0,j=0;j<g.length;i+=4,j++)g[j]=d[i]*.299+d[i+1]*.587+d[i+2]*.114;return g};
+const putGray=(c,g)=>{const x=c.getContext('2d');const id=x.createImageData(c.width,c.height),d=id.data;for(let i=0,j=0;j<g.length;i+=4,j++){d[i]=d[i+1]=d[i+2]=g[j];d[i+3]=255}x.putImageData(id,0,0);return c};
+const otsu=g=>{const h=new Float64Array(256);for(let i=0;i<g.length;i++)h[g[i]]++;const n=g.length;let sum=0;for(let i=0;i<256;i++)sum+=i*h[i];let sB=0,wB=0,best=0,t=127;
+ for(let i=0;i<256;i++){wB+=h[i];if(!wB)continue;const wF=n-wB;if(!wF)break;sB+=i*h[i];const v=wB*wF*(sB/wB-(sum-sB)/wF)**2;if(v>best){best=v;t=i}}return t};
+const integral=(g,w,h)=>{const W=w+1,I=new Uint32Array(W*(h+1));for(let y=0;y<h;y++){let s=0;for(let x=0;x<w;x++){s+=g[y*w+x];I[(y+1)*W+x+1]=I[y*W+x+1]+s}}return I};
+const boxMean=(I,w,h,x,y,r)=>{const x0=x>r?x-r:0,y0=y>r?y-r:0,x1=x+r+1<w?x+r+1:w,y1=y+r+1<h?y+r+1:h,W=w+1;return(I[y1*W+x1]-I[y0*W+x1]-I[y1*W+x0]+I[y0*W+x0])/((x1-x0)*(y1-y0))};
+// cari kertas struk (lebih terang dari latar)
+const findPaper=c=>{const s=Math.min(1,360/Math.max(c.width,c.height)),w=Math.round(c.width*s),h=Math.round(c.height*s);const sm=mk(w,h);sm.getContext('2d').drawImage(c,0,0,w,h);
+ const g=grayOf(sm),N=w*h,T1=otsu(g),up=g.filter(v=>v>T1),T2=up.length>50?otsu(up):T1;
+ const comp=T=>{const lab=new Int32Array(N),q=new Int32Array(N);let best=null,id=0;
+  for(let i=0;i<N;i++){if(lab[i]||g[i]<=T)continue;id++;let qh=0,qt=0,n=0,x0=w,x1=0,y0=h,y1=0;q[qt++]=i;lab[i]=id;
+   while(qh<qt){const j=q[qh++],x=j%w,y=(j/w)|0;n++;if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+    for(const k of[x>0?j-1:-1,x<w-1?j+1:-1,y>0?j-w:-1,y<h-1?j+w:-1])if(k>=0&&!lab[k]&&g[k]>T){lab[k]=id;q[qt++]=k}}
+   if(!best||n>best.n)best={n,x0,x1,y0,y1}}return best};
+ // dua ambang: pisahkan kertas dari latar yang juga agak terang
+ // pilih potongan yang paling menyerupai kertas persegi panjang
+ let b=null,bs=0;for(const f of[0,.25,.5,.75,1]){const k=comp(T1+(T2-T1)*f);if(!k||k.n<.04*N)continue;const A=(k.x1-k.x0+1)*(k.y1-k.y0+1);if(A>.85*N)continue;const sc=k.n/A*Math.pow(k.n/N,.25);if(sc>bs){bs=sc;b=k}}if(!b)return null;
+ const bw=b.x1-b.x0+1,bh=b.y1-b.y0+1;
+ const mx=bw*.03,my=bh*.03,X=Math.max(0,b.x0-mx),Y=Math.max(0,b.y0-my);return{x:X/s,y:Y/s,w:(Math.min(w,b.x1+1+mx)-X)/s,h:(Math.min(h,b.y1+1+my)-Y)/s}};
+// perkirakan kemiringan baris teks (derajat)
+const skewOf=(c,R)=>{const s=Math.min(1,600/R.w),w=Math.round(R.w*s),h=Math.round(R.h*s);const sm=mk(w,h);sm.getContext('2d').drawImage(c,R.x,R.y,R.w,R.h,0,0,w,h);
+ const g=grayOf(sm),I=integral(g,w,h),px=[],py=[];for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(g[y*w+x]<boxMean(I,w,h,x,y,10)-14){px.push(x-w/2);py.push(y-h/2)}
+ if(px.length<150)return 0;const H=Math.ceil(Math.hypot(w,h))+4,off=H/2;
+ const score=d=>{const a=d*Math.PI/180,sn=Math.sin(a),cs=Math.cos(a),b=new Float32Array(H);for(let i=0;i<px.length;i++)b[(py[i]*cs-px[i]*sn+off)|0]++;let s2=0;for(let i=0;i<H;i++)s2+=b[i]*b[i];return s2};
+ let best=0,bs=score(0);for(let d=-15;d<=15;d+=.5){const v=score(d);if(v>bs){bs=v;best=d}}
+ const c0=best;for(let d=c0-.4;d<=c0+.41;d+=.1){const v=score(d);if(v>bs){bs=v;best=d}}return best};
+// potong + putar + perbesar
+const prep=(c,R,deg)=>{let s=Math.max(.4,Math.min(2.5,1700/R.w));const a=deg*Math.PI/180;
+ const dims=s=>[Math.round(Math.abs(R.w*s*Math.cos(a))+Math.abs(R.h*s*Math.sin(a))),Math.round(Math.abs(R.w*s*Math.sin(a))+Math.abs(R.h*s*Math.cos(a)))];
+ let[W,H]=dims(s);if(W*H>6e6){s*=Math.sqrt(6e6/(W*H));[W,H]=dims(s)}
+ const o=mk(W,H),x=o.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,W,H);x.translate(W/2,H/2);x.rotate(-a);x.imageSmoothingQuality='high';x.drawImage(c,R.x,R.y,R.w,R.h,-R.w*s/2,-R.h*s/2,R.w*s,R.h*s);return o};
+// ratakan bayangan/cahaya, lalu perkuat kontras tinta pudar
+const flatten=c=>{const w=c.width,h=c.height,g=grayOf(c),I=integral(g,w,h),r=Math.max(15,Math.round(Math.min(w,h)/16)),o=new Uint8ClampedArray(g.length);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;o[i]=g[i]/Math.max(1,boxMean(I,w,h,x,y,r))*235}
+ const hist=new Uint32Array(256);for(let i=0;i<o.length;i++)hist[o[i]]++;let acc=0,lo=0,md=235;for(let i=0;i<256;i++){acc+=hist[i];if(acc<o.length*.005)lo=i;if(acc<o.length*.5)md=i}
+ const k=245/Math.max(20,md-lo);for(let i=0;i<o.length;i++)o[i]=(o[i]-lo)*k;
+ // putihkan sisa latar/bayangan yang menyentuh tepi (bukan bagian struk)
+ const q=new Int32Array(o.length),seen=new Uint8Array(o.length);let qt=0;const push=i=>{if(!seen[i]&&o[i]<140){seen[i]=1;q[qt++]=i}};
+ for(let x=0;x<w;x++){push(x);push((h-1)*w+x)}for(let y=0;y<h;y++){push(y*w);push(y*w+w-1)}
+ for(let qh=0;qh<qt;qh++){const j=q[qh],x=j%w;o[j]=255;if(x>0)push(j-1);if(x<w-1)push(j+1);if(j>=w)push(j-w);if(j<o.length-w)push(j+w)}
+ return putGray(mk(w,h),o)};
+// pertajam (unsharp mask) untuk foto agak buram
+const sharpen=(g,w,h)=>{const I=integral(g,w,h),o=new Uint8ClampedArray(g.length),r=Math.max(2,Math.round(Math.min(w,h)/400));for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;o[i]=g[i]+1.6*(g[i]-boxMean(I,w,h,x,y,r))}return o};
+// hitam-putih adaptif (untuk bacaan kedua)
+const binarize=c=>{const w=c.width,h=c.height,g=sharpen(grayOf(c),w,h),I=integral(g,w,h),r=Math.max(8,Math.round(Math.min(w,h)/45)),o=new Uint8ClampedArray(g.length);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;o[i]=g[i]<boxMean(I,w,h,x,y,r)*.86?0:255}return putGray(mk(w,h),o)};
+
 let worker=null;
-const getWorker=async log=>{if(worker)return worker;
+const getWorker=async log=>{getWorker.log=log;if(worker)return worker;
  for(let i=0;i<50&&!window.Tesseract;i++)await new Promise(r=>setTimeout(r,100));
  if(!window.Tesseract)throw new Error('ocr-lib');
- const w=Tesseract.createWorker('ind+eng',1,{logger:m=>log&&log(m)});
+ const w=Tesseract.createWorker('ind+eng',1,{logger:m=>getWorker.log&&getWorker.log(m)});
  const to=new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),90000));
  try{worker=await Promise.race([w,to])}catch(e){w.then(x=>x.terminate()).catch(()=>{});throw e}
  return worker};
+// baca ulang angka pada baris penting dengan mode khusus digit
+const KEYLINE=/t[o0]ta|jumlah|tunai|cash|bayar|kembali|change|sub|harga\s*jual|debit|non\s*tunai|qris|diskon|disc|ppn|pajak|pb1|tax/i;
+const normL=s=>s.replace(/\s+/g,' ').trim();
+async function reread(w,c,data,psm){const fix={},L=data.lines||[],jobs=[];
+ L.forEach((l,i)=>{if(!KEYLINE.test(l.text))return;const dig=x=>(x.text.match(/\d/g)||[]).length>=2;let tgt=l;if(!(l.words||[]).some(dig)&&L[i+1]&&!KEYLINE.test(L[i+1].text)&&(L[i+1].words||[]).some(dig))tgt=L[i+1];const ws=(tgt.words||[]).filter(dig);
+  if(ws.length)jobs.push([tgt,ws[ws.length-1].bbox]);
+  else{const b=l.bbox,x0=Math.min(c.width-20,b.x1+(b.y1-b.y0));if(c.width-x0>(b.y1-b.y0)*2)jobs.push([l,{x0,y0:b.y0,x1:c.width-4,y1:b.y1}])}});
+ if(!jobs.length)return fix;
+ await w.setParameters({tessedit_char_whitelist:'0123456789.,',tessedit_pageseg_mode:'7'});
+ try{for(const[l,b]of jobs.slice(-10)){ph=(b.y1-b.y0)*.35,pw=(b.y1-b.y0)*.5,x0=Math.max(0,b.x0-pw),y0=Math.max(0,b.y0-ph),cw=Math.min(c.width,b.x1+pw)-x0,ch=Math.min(c.height,b.y1+ph)-y0;
+  if(cw<8||ch<8)continue;const s=Math.min(4,Math.max(1,64/ch));const cc=mk(Math.round(cw*s)+20,Math.round(ch*s)+20),x=cc.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,cc.width,cc.height);x.drawImage(c,x0,y0,cw,ch,10,10,cw*s,ch*s);
+  const t=((await w.recognize(cc)).data.text||'').replace(/\s/g,'');const tok=(t.match(/\d[\d.,]*\d/g)||[]).filter(z=>z.replace(/\D/g,'').length>=3).pop();if(tok){const v=toNum(tok);if(v>=100)fix[normL(l.text)]=v}}}
+ finally{await w.setParameters({tessedit_char_whitelist:'',tessedit_pageseg_mode:psm})}
+ return fix}
 
 async function processImage(file){
+ let cancelled=false;
  openSheet(`<h2 style="margin:0 0 8px">Membaca struk…</h2><div class="frame" style="max-width:300px"><img id="si" alt="Struk yang dipindai"><div class="scanline"></div></div>
  <div class="prog"><i id="pg"></i></div><div class="hint" id="ps">Menyiapkan foto…</div><button class="ghost" id="cx" style="width:100%;margin-top:8px">Batal</button>`,()=>{$('#cx').onclick=()=>{cancelled=true;closeSheet()}});
- let cancelled=false;
  const st=(t,p)=>{if($('#ps'))$('#ps').textContent=t;if(p!=null&&$('#pg'))$('#pg').style.width=Math.round(p*100)+'%'};
  let im;try{im=await loadImg(file)}catch(e){closeSheet();toast('Foto tidak bisa dibuka');return}
  const keep=await toBlob(toCanvas(im,1200),.7);openSheet.url=URL.createObjectURL(keep);if($('#si'))$('#si').src=openSheet.url;
- const c=enhance(toCanvas(im,2000));
- let text='';
- try{const w=await getWorker(m=>{if(m.status==='recognizing text')st('Membaca teks… '+Math.round(m.progress*100)+'%',.35+m.progress*.65);else if(/load|init/.test(m.status))st(m.status.includes('language')?'Mengunduh data bahasa (sekali saja)…':'Menyiapkan pembaca teks…',Math.min(.35,(m.progress||0)*.35))});
-  st('Membaca teks…',.35);const r=await w.recognize(c);text=r.data.text||''}
- catch(e){if(cancelled)return;closeSheet();
-  txForm({id:uid(),type:'out',amount:0,cat:'belanja',merchant:'',note:'',date:today(),time:nowHM(),src:'scan'},{img:keep,warn:navigator.onLine?'Pembaca teks gagal dimuat. Isi jumlahnya manual, foto struk tetap tersimpan.':'Anda sedang offline dan pembaca teks belum pernah diunduh. Isi manual dulu, atau scan lagi saat online.'});return}
+ st('Merapikan foto: memotong, meluruskan, meratakan cahaya…',.05);await pause();
+ let c1;try{const base=toCanvas(im,2600);const R=findPaper(base)||{x:0,y:0,w:base.width,h:base.height};c1=flatten(prep(base,R,skewOf(base,R)))}catch(e){c1=toCanvas(im,2000)}
  if(cancelled)return;
- const r=parseReceipt(text);closeSheet();
- txForm({id:uid(),type:'out',amount:r.total||0,cat:r.cat,merchant:r.merchant,note:'',date:r.date||today(),time:r.time||nowHM(),src:'scan',ocr:text.trim(),items:r.items},
-  {img:keep,amounts:r.amounts,warn:r.total?null:'Total belanja tidak terbaca. Pilih salah satu angka di bawah atau isi manual.'})}
+ let passes=[],r=null,phase=0,oc=0;
+ try{const w=await getWorker(m=>{if(m.status==='recognizing text')st(['Membaca teks…','Memeriksa angka…','Membaca ulang untuk memastikan…'][phase]+' '+Math.round(m.progress*100)+'%',[.15,.6,.7][phase]+m.progress*[.4,.08,.25][phase]);else if(/load|init/.test(m.status))st(m.status.includes('language')?'Mengunduh data bahasa (sekali saja)…':'Menyiapkan pembaca teks…',Math.min(.15,(m.progress||0)*.15))});
+  await w.setParameters({tessedit_pageseg_mode:'4',preserve_interword_spaces:'1',user_defined_dpi:'300'});
+  const d1=(await w.recognize(c1)).data;if(cancelled)return;phase=1;oc=Math.round(d1.confidence||0);
+  passes.push({text:d1.text||'',fix:await reread(w,c1,d1,'4')});r=parseMulti(passes);
+  if(r.conf!=='ok'&&!cancelled){phase=2;const c2=binarize(c1);await w.setParameters({tessedit_pageseg_mode:'6'});const d2=(await w.recognize(c2)).data;
+   passes.push({text:d2.text||'',fix:await reread(w,c2,d2,'6')});await w.setParameters({tessedit_pageseg_mode:'4'});r=parseMulti(passes)}}
+ catch(e){console.error('scan',e&&e.message||e);if(cancelled)return;closeSheet();
+  txForm({id:uid(),type:'out',amount:0,cat:'belanja',merchant:'',note:'',date:today(),time:nowHM(),src:'scan'},{img:keep,warn:navigator.onLine?'Pembaca teks gagal dimuat. Isi jumlahnya manual, foto struk tetap tersimpan.':'Anda sedang offline dan pembaca teks belum pernah diunduh. Isi manual dulu, atau scan lagi saat online.'});return}
+ if(cancelled)return;closeSheet();
+ const unsure=r.conf!=='ok'&&oc<55;
+ txForm({id:uid(),type:'out',amount:unsure?0:(r.total||0),cat:r.cat,merchant:r.merchant,note:'',date:r.date||today(),time:r.time||nowHM(),src:'scan',ocr:passes[0].text.trim(),items:r.items},
+  {img:keep,amounts:unsure&&r.total?[r.total,...r.amounts.filter(v=>v!==r.total)]:r.amounts,conf:r.total&&!unsure?r.conf:null,why:r.why,oc,warn:r.total?(unsure?'Foto kurang jelas (buram, gelap, atau terlalu jauh), jadi total tidak diisi otomatis agar tidak salah. Foto ulang lebih dekat dan terang, atau ketuk angka yang benar di bawah / isi manual.':null):(oc<55?'Foto terlalu buram untuk dibaca. Foto ulang lebih dekat, lurus, dan di tempat terang.':'Total belanja tidak terbaca. Pilih salah satu angka di bawah atau isi manual.')})}
 
 /* ---------- parser struk ---------- */
 const MON={jan:1,feb:2,mar:3,apr:4,mei:5,may:5,jun:6,jul:7,agu:8,agt:8,aug:8,ags:8,sep:9,okt:10,oct:10,nov:11,des:12,dec:12};
@@ -321,25 +389,38 @@ const CATKEY=[['transport',/spbu|pertamina|shell|bp-?akr|vivo|pertalite|pertamax
  ['belanja',/indomaret|alfamart|alfamidi|superindo|hypermart|transmart|carrefour|lotte|giant|hero|minimarket|supermarket|mart\b|toko|swalayan|grosir|pasar|kelontong/i],
  ['makan',/bakso|mie ayam|nasi|sate|soto|martabak|roti|boba|es teh|teh manis|minuman|makanan|warung/i]];
 const NUMTOK=/\d[\d.,]*\d|\d/g;
-const toNum=t=>{t=t.replace(/[^\d.,]/g,'');const m=t.match(/^(.*\d)[.,](\d{1,2})$/);if(m&&(/[.,]\d{3}$/.test(m[1])||m[1].length>3))t=m[1];
+const toNum=t=>{t=t.replace(/[^\d.,]/g,'').replace(/^[.,]+|[.,]+$/g,'');const m=t.match(/^(.*\d)[.,](\d{1,2})$/);if(m&&(/[.,]\d{3}$/.test(m[1])||m[1].replace(/\D/g,'').length>3))t=m[1];
  const v=+t.replace(/[.,]/g,'');return isFinite(v)?v:0};
-const amountsIn=l=>{if(/\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{1,2}:\d{2}/.test(l))l=l.replace(/\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{1,2}:\d{2}(:\d{2})?/g,' ');
- return(l.replace(/(\d)\s(\d{3})(?!\d)/g,'$1.$2').match(NUMTOK)||[]).filter(t=>/[.,]\d{3}/.test(t)||t.replace(/\D/g,'').length>=3).map(toNum).filter(v=>v>=100&&v<1e9)};
-function parseReceipt(text){
- const lines=text.split('\n').map(s=>s.replace(/\s+/g,' ').trim()).filter(Boolean);
- const EXC=/sub\s*-?\s*tot|kembali|kembalian|change|tunai|cash|diskon|disc|hemat|potongan|ppn|pajak|tax|service|qty|poin|point|saldo|debit card|no\.?\s*kartu/i;
- const KEYS=[/grand\s*total|total\s*akhir|total\s*bayar|total\s*belanja|total\s*pembayaran|jumlah\s*bayar|total\s*tagihan/i,/\btotal\b|t0tal|tota1|jumlah|tagihan|netto|harus\s*dibayar|amount\s*due/i];
- let total=0;
- for(const K of KEYS){for(let i=lines.length-1;i>=0;i--){const l=lines[i];if(!K.test(l)||EXC.test(l))continue;let a=amountsIn(l);if(!a.length&&lines[i+1])a=amountsIn(lines[i+1]);if(a.length){total=Math.max(...a);break}}if(total)break}
- if(!total){const cash=lines.find(l=>/tunai|cash/i.test(l)),chg=lines.find(l=>/kembali|change/i.test(l));if(cash&&chg){const a=amountsIn(cash),b=amountsIn(chg);if(a.length&&b.length&&a[0]>b[0])total=a[0]-b[0]}}
- const PH=/telp|tel\.|phone|\bhp\b|wa\b|whatsapp|npwp|nota|no\.|kasir|member|ref|trx|id\b/i;
- const all=[];lines.forEach(l=>{if(!/kembali|change/i.test(l)&&!PH.test(l))all.push(...amountsIn(l))});
- const amounts=[...new Set(all)].sort((a,b)=>b-a);
- if(!total&&amounts.length){const nonCash=[];lines.forEach(l=>{if(!/tunai|cash|kembali|change|bayar/i.test(l)&&!PH.test(l))nonCash.push(...amountsIn(l))});total=nonCash.length?Math.max(...nonCash):0}
+// perbaiki huruf yang salah terbaca di dalam angka, dan angka yang terpecah spasi
+const fixDigits=l=>l.replace(/(^|[^A-Za-z])([0-9OoQDIl|!SsBZz][0-9OoQDIl|!SsBZz.,]*)(?![A-Za-z])/g,(m,p,t)=>{const d=(t.match(/\d/g)||[]).length,L=(t.match(/[A-Za-z|!]/g)||[]).length;
+  return p+(d>=1&&d>=L?t.replace(/[OoQD]/g,'0').replace(/[Il|!]/g,'1').replace(/[Ss]/g,'5').replace(/B/g,'8').replace(/[Zz]/g,'2'):t)})
+ .replace(/(\d)\s*([.,])\s+(\d{3})(?!\d)/g,'$1$2$3').replace(/(\d)\s+([.,])(\d{3})(?!\d)/g,'$1$2$3');
+const amountsIn=l=>{l=fixDigits(l).replace(/\b\d{1,2}[.:]\d{2}[.:]\d{2}\b/g,' ');if(/\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{1,2}:\d{2}/.test(l))l=l.replace(/\d{1,4}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{1,2}:\d{2}(:\d{2})?/g,' ');
+ return(l.replace(/(\d)\s(\d{3})(?!\d)/g,'$1.$2').replace(/\d+\s*%/g,' ').match(NUMTOK)||[]).filter(t=>/[.,]\d{3}/.test(t)||t.replace(/\D/g,'').length>=3).map(toNum).filter(v=>v>=100&&v<1e9)};
+function parseReceipt(text,fix){fix=fix||{};
+ const lines=text.split('\n').map(normL).filter(Boolean);
+ const A=l=>{const a=amountsIn(l),f=fix[l];return f?[f,...a.filter(v=>v!==f)]:a};
+ const val=i=>{let a=A(lines[i]),f=fix[lines[i]];if(!a.length&&lines[i+1]&&!/[a-z]{4}/i.test(lines[i+1].replace(/rp/gi,''))){a=A(lines[i+1]);f=fix[lines[i+1]]}return a.length?(f||a[a.length-1]):0};
+ const idx=(re,ex)=>lines.map((l,i)=>re.test(l)&&!(ex&&ex.test(l))?i:-1).filter(i=>i>=0);
+ const last=(re,ex)=>{const r=idx(re,ex);return r.length?val(r[r.length-1]):0};
+ const C=new Map(),add=(v,s,why)=>{if(!v||v<100)return;const c=C.get(v)||{s:0,why:new Set()};c.s+=s;c.why.add(why);C.set(v,c)};
+ const STRONG=/grand\s*t[o0]t|t[o0]tal\s*(akhir|bayar|belanja|pembayaran|tagihan|harga)|jumlah\s*bayar|harus\s*dibayar|amount\s*due/i;
+ const WEAK=/\bt[o0]ta[l1iI]|\bjumlah\b|tagihan|netto/i;
+ const NOT=/sub\s*-?\s*t|kembali|change|tunai|cash|diskon|disc|hemat|potong|ppn|pajak|tax|service|qty|item|poin|point|saldo/i;
+ idx(STRONG,NOT).forEach(i=>add(val(i),5,'baris total'));
+ idx(WEAK,NOT).forEach(i=>{if(!STRONG.test(lines[i]))add(val(i),4,'baris total')});
+ const cash=last(/\btunai\b|\bcash\b|^bayar\b|^uang\b/i,/non\s*tunai/i),chg=last(/kembali|change/i);
+ if(cash&&chg&&cash>chg)add(cash-chg,4,'tunai − kembalian');
+ const sub=last(/sub\s*-?\s*t[o0]t|harga\s*jual/i);const sub0=sub;
+ const disc=idx(/diskon|disc|potongan|hemat|promo/i,/sub|t[o0]tal/i).reduce((a,i)=>a+val(i),0),tax=idx(/ppn|pajak|pb1|tax|service/i,/sub|t[o0]tal/i).reduce((a,i)=>{const v=val(i),pm=fixDigits(lines[i]).match(/(\d{1,2}(?:[.,]\d)?)\s*%/);
+  // pajak persen: hitung dari subtotal agar tidak bergantung pada angka pajak yang salah baca
+  if(pm&&sub0){const t=Math.round(sub0*parseFloat(pm[1].replace(',','.'))/100);if(t>=100&&t!==v)return a+t}return a+v},0);
+ if(sub)add(sub-disc+tax,disc||tax?4:2,disc||tax?'subtotal − diskon + pajak':'subtotal');
+ const paid=last(/non\s*tunai|debit|kredit|credit|qris|ovo|gopay|dana\b|shopee|edc|kartu/i);if(paid)add(paid,2,'pembayaran non-tunai');
  // tanggal
  let date=null,time=null;const T=today(),min=addD(T,-400);
  const ok=(y,m,d)=>{if(y<100)y+=2000;if(m<1||m>12||d<1||d>31)return null;const s=y+'-'+pad(m)+'-'+pad(d);return s<=addD(T,1)&&s>=min?s:null};
- for(const l of lines){let m;
+ for(const l0 of lines){const l=fixDigits(l0);let m;
   if(!date&&(m=l.match(/(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})/)))date=ok(+m[1],+m[2],+m[3]);
   if(!date&&(m=l.match(/(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/)))date=ok(+m[3],+m[2],+m[1]);
   if(!date&&(m=l.match(/(\d{1,2})[\s\-.\/]*([a-z]{3})[a-z]*[\s\-.\/,]*(\d{2,4})/i))&&MON[m[2].toLowerCase()])date=ok(+m[3],MON[m[2].toLowerCase()],+m[1]);
@@ -349,11 +430,35 @@ function parseReceipt(text){
  let merchant='';for(const l of lines.slice(0,6)){const letters=(l.match(/[a-z]/gi)||[]).length;if(letters>=3&&letters/l.length>.6&&!BAD.test(l)&&!/\d{4,}/.test(l)){merchant=l.replace(/[^\w\s&'.-]/g,'').trim();break}}
  if(merchant===merchant.toUpperCase()||merchant===merchant.toLowerCase())merchant=merchant.toLowerCase().replace(/\b\w/g,c=>c.toUpperCase());
  // item
- const items=[];const stopAt=lines.findIndex(l=>KEYS[1].test(l)||/sub\s*-?\s*tot/i.test(l));
- lines.slice(0,stopAt>0?stopAt:lines.length).forEach(l=>{if(EXC.test(l)||BAD.test(l))return;const a=amountsIn(l);const name=l.replace(/[\d.,x@:]+/gi,' ').replace(/\s+/g,' ').trim();if(a.length&&name.length>=3&&/[a-z]{3}/i.test(name))items.push({n:name.slice(0,40),p:a[a.length-1]})});
+ const items=[];const stopAt=lines.findIndex(l=>WEAK.test(l)||STRONG.test(l)||/sub\s*-?\s*t|harga\s*jual/i.test(l));
+ lines.slice(0,stopAt>0?stopAt:lines.length).forEach(l=>{if(NOT.test(l)||BAD.test(l))return;const a=A(l);const name=l.replace(/[\d.,x@:]+/gi,' ').replace(/\s+/g,' ').trim();if(a.length&&name.length>=3&&/[a-z]{3}/i.test(name))items.push({n:name.slice(0,40),p:a[a.length-1]})});
+ if(items.length>=2)add(items.reduce((s,x)=>s+x.p,0),3,'jumlah harga item');
+ const PH=/telp|tel\.|phone|\bhp\b|wa\b|whatsapp|npwp|nota|no\.|kasir|member|ref|trx|id\b/i;
+ const all=[];lines.forEach(l=>{if(!/kembali|change/i.test(l)&&!PH.test(l))all.push(...A(l))});
+ if(!C.size){const nc=[];lines.forEach(l=>{if(!/tunai|cash|kembali|change|bayar/i.test(l)&&!PH.test(l))nc.push(...A(l))});if(nc.length)add(Math.max(...nc),1,'angka terbesar')}
  const cat=(CATKEY.find(([,re])=>re.test(merchant))||CATKEY.find(([,re])=>re.test(text))||['belanja'])[0];
- return{total,date,time,merchant:merchant.slice(0,40),cat,amounts,items:items.slice(0,40)}}
-window.parseReceipt=parseReceipt;
+ return{C,date,time,merchant:merchant.slice(0,40),cat,all,items:items.slice(0,40)}}
+// gabungkan beberapa kali baca; angka yang didukung paling banyak bukti dipilih
+const ARITH=new Set(['tunai − kembalian','subtotal − diskon + pajak','jumlah harga item']);
+const LOOK=new Set(['05','06','08','09','35','38','39','56','58','59','68','69','89','03','36','17','27','14','47']);
+// beda hanya pada digit yang bentuknya mirip (mis. 8↔5, 6↔8) → kemungkinan salah baca
+const similar=(a,b)=>{a=String(a);b=String(b);if(a.length!==b.length||a===b)return false;let d=0;for(let i=0;i<a.length;i++)if(a[i]!==b[i]){if(!LOOK.has([a[i],b[i]].sort().join('')))return false;d++}return d===1};
+function parseMulti(passes){const M=new Map();let base=null;const all=[];
+ passes.forEach((p,k)=>{const r=parseReceipt(p.text,p.fix);if(!base)base=r;else for(const f of['date','time','merchant'])if(!base[f]&&r[f])base[f]=r[f];all.push(...r.all);
+  r.C.forEach((c,v)=>{const m=M.get(v)||{s:0,why:new Set(),n:new Set()};m.s+=c.s;c.why.forEach(x=>m.why.add(x));m.n.add(k);M.set(v,m)})});
+ M.forEach(m=>{if(m.n.size>1){m.s+=2;m.why.add('terbaca sama di '+m.n.size+' kali baca')}});
+ const ar=m=>[...m.why].filter(x=>ARITH.has(x)).length;
+ const E=[...M.entries()].sort((a,b)=>b[1].s-a[1].s||ar(b[1])-ar(a[1])||b[0]-a[0]);let best=E[0];
+ // baris total tanpa cek hitungan, tapi ada hasil hitungan yang hanya beda digit mirip → pakai hasil hitungan
+ let hint=null;
+ if(best&&!ar(best[1])){const alt=E.find(([v,m])=>ar(m)&&similar(v,best[0]));
+  if(alt){const strong=alt[1].why.has('tunai − kembalian')||alt[1].why.has('subtotal − diskon + pajak')||ar(alt[1])>=2;
+   if(strong){alt[1].why.add('dikoreksi dari '+rp(best[0]));best[1].why.forEach(x=>alt[1].why.add(x));best=alt}else hint=alt[0]}}
+ const total=best?best[0]:0,why=best?[...best[1].why]:[];
+ const conf=best&&ar(best[1])&&why.length>=2?'ok':'check';
+ let amounts=[...new Set(all)].sort((a,b)=>b-a);if(total)amounts=amounts.filter(v=>v<=total*3);if(hint)amounts.unshift(hint);
+ return{...base,total,why,conf,amounts:[...new Set(amounts)]}}
+window.parseReceipt=(t,f)=>parseMulti([{text:t,fix:f||{}}]);
 
 /* ---------- setelan ---------- */
 const csv=()=>{const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';return['Tanggal,Jam,Jenis,Kategori,Toko/Keterangan,Jumlah,Catatan'].concat([...TX].sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time)).map(t=>[t.date,t.time,t.type==='out'?'Pengeluaran':'Pemasukan',catOf(t.cat)[1],t.merchant,t.type==='out'?-t.amount:t.amount,t.note].map(q).join(','))).join('\n')};
